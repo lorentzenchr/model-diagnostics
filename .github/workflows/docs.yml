@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: 3.x
       - name: Install Hatch
-        uses: pypa/hatch@f647ed70d49adb885f53a27d1c7f5bdaeacf2c60
+        uses: pypa/hatch@1c37a87f6963361f9d6829f5cf11ad717a0e1f87
       - name: Build docs
         run: hatch run docs:build
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5
