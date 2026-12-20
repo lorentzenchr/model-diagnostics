@@ -1,3 +1,4 @@
+import copy
 import sys
 import warnings
 
@@ -17,6 +18,8 @@ from model_diagnostics._utils.array import (
     safe_index_rows,
 )
 from model_diagnostics._utils.binning import compute_grid
+from model_diagnostics._utils.test_helper import SkipContainer, pd_DataFrame
+from model_diagnostics.calibration import compute_marginal
 from model_diagnostics.xai import compute_partial_dependence
 
 
@@ -183,3 +186,102 @@ def test_compute_partial_dependence(
         assert_frame_equal(
             X_orig, pl.DataFrame(X, schema=["a", "b"], orient="row"), check_dtypes=False
         )
+
+
+@pytest.mark.parametrize(
+    "X",
+    [
+        np.array([[0, 0], [1, 1], [2, 0], [3, 1]]),
+        pd_DataFrame({"a": [0, 1, 2, 3], "b": [0, 1, 0, 1]}, index=[7, 2, 9, 3]),
+        pl.DataFrame({"a": [0, 1, 2, 3], "b": [0, 1, 0, 1]}),
+    ],
+)
+@pytest.mark.parametrize("weights", [None, [1, 2, 3, 4]])
+@pytest.mark.parametrize("n_max", [None, 3])
+def test_partial_dependence_fractional_grid_for_integer_features(X, weights, n_max):
+    """Integer storage must not round the grid used to evaluate a numeric model."""
+    if isinstance(X, SkipContainer):
+        pytest.skip("pandas not available")
+    original = copy.deepcopy(X)
+    grid = np.array([0.5, 2.5])
+    background = np.array([0, 1, 0, 1])
+    w = None if weights is None else np.array(weights)
+    if n_max is not None:
+        rows = np.random.default_rng(123).choice(4, size=n_max, replace=False)
+        background = background[rows]
+        if w is not None:
+            w = w[rows]
+    expected = 2 * grid + 3 * np.average(background, weights=w)
+
+    def predict(x):
+        return 2 * np.asarray(get_second_dimension(x, 0)) + 3 * np.asarray(
+            get_second_dimension(x, 1)
+        )
+
+    result = compute_partial_dependence(
+        predict, X, features=0, grid=grid, weights=weights, n_max=n_max, rng=123
+    )
+    assert_allclose(result, expected)
+
+    # Marginal diagnostics automatically evaluate at the fractional bin means.
+    marginal = compute_marginal(
+        y_obs=predict(X),
+        y_pred=predict(X),
+        X=X,
+        feature_name=0,
+        predict_function=predict,
+        weights=weights,
+        n_bins=2,
+        bin_method="uniform",
+        n_max=n_max,
+        rng=123,
+    )
+    assert_allclose(marginal[:, 0], grid)
+    assert_allclose(marginal["partial_dependence"], expected)
+    if is_pandas_df(X):
+        sys.modules["pandas"].testing.assert_frame_equal(X, original)
+    elif isinstance(X, pl.DataFrame):
+        assert_frame_equal(X, original)
+    else:
+        assert_equal(X, original)
+        assert X.dtype == original.dtype
+
+
+@pytest.mark.parametrize(
+    "background",
+    [
+        np.array([2**53 + 1, 2**53 + 3], dtype=np.int64),
+        np.array([-(2**53 + 1), -(2**53 + 3)], dtype=np.int64),
+        np.array([2**64 - 1, 2**64 - 3], dtype=np.uint64),
+    ],
+)
+def test_partial_dependence_preserves_untouched_large_integers(background):
+    """Promoting a grid must not change predictions through other columns."""
+    X = np.column_stack((np.array([0, 1], dtype=background.dtype), background))
+
+    def predict(x):
+        assert_equal(np.asarray(x[:, 1], dtype=object), background.astype(object))
+        parity = np.array([int(v) % 2 for v in x[:, 1]], dtype=float)
+        return np.asarray(x[:, 0], dtype=float) + parity
+
+    result = compute_partial_dependence(predict, X, 0, grid=[0.5], n_max=None)
+    assert_allclose(result, [1.5])
+    assert_equal(X[:, 1], background)
+
+
+def test_partial_dependence_preserves_numeric_categories():
+    pandas = sys.modules.get("pandas")
+    if pandas is None:
+        pytest.skip("pandas not available")
+    X = pandas.DataFrame({"a": pandas.Categorical([0, 1, 0, 1])})
+
+    def predict(x):
+        assert x["a"].dtype == X["a"].dtype
+        return np.ones(len(x))
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message="Constructing a Categorical with a dtype and values"
+        )
+        result = compute_partial_dependence(predict, X, 0, grid=[0.5], n_max=None)
+    assert_allclose(result, [1])

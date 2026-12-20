@@ -1,6 +1,6 @@
 import copy
 import operator
-from typing import Callable
+from typing import Any, Callable, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -59,6 +59,13 @@ def compute_partial_dependence(
     -------
     np.ndarray : shape (n_grid,)
         Partial dependence values for the grid.
+
+    Notes
+    -----
+    Integer numerical features are promoted when the grid contains fractional values.
+    Models requiring integer input should be evaluated on an integer-valued grid.
+    For numpy arrays, an object dtype is used if converting untouched integer columns
+    to float could lose precision.
     """
     n = length_of_first_dimension(X)
     try:
@@ -93,6 +100,39 @@ def compute_partial_dependence(
         pass
     else:
         X = copy.deepcopy(X)
+
+    if isinstance(X, np.ndarray):
+        feature_is_integer = X.dtype.kind in "iu"
+    elif isinstance(X, pl.DataFrame):
+        feature_is_integer = X.dtypes[feature_idx].is_integer()
+    elif is_pandas_df(X):
+        feature_is_integer = cast(Any, X).dtypes.iloc[feature_idx].kind in "iu"
+    else:
+        feature_is_integer = False
+    if feature_is_integer:
+        grid_values = np.asarray(grid)
+        if grid_values.dtype.kind == "f" and np.any(
+            (grid_values != np.trunc(grid_values)) | ~np.isfinite(grid_values)
+        ):
+            # Avoid truncating fractional values when inserting the PD grid.
+            if is_pandas_df(X):
+                pandas_X = cast(Any, X)
+                pandas_X.isetitem(
+                    feature_idx, pandas_X.iloc[:, feature_idx].astype(np.float64)
+                )
+            elif isinstance(X, pl.DataFrame):
+                X = X.with_columns(pl.col(X.columns[feature_idx]).cast(pl.Float64))
+            elif isinstance(X, np.ndarray):
+                # A homogeneous array cannot promote just one column. Preserve large
+                # integers in the other columns rather than rounding them to float.
+                other_min = np.delete(X.min(axis=0), feature_idx)
+                other_max = np.delete(X.max(axis=0), feature_idx)
+                dtype = (
+                    object
+                    if np.any(other_min < -(2**53)) or np.any(other_max > 2**53)
+                    else np.float64
+                )
+                X = X.astype(dtype)
 
     # X is stacked n_grid times, and grid column is replaced by replicated grid
     X_stacked = safe_index_rows(X, np.tile(np.arange(n), n_grid))
